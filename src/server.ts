@@ -31,8 +31,7 @@ function adminAuth(req: Request, res: Response, next: NextFunction) {
   }
   const header = req.headers.authorization ?? "";
   const bearer = header.startsWith("Bearer ") ? header.slice(7) : null;
-  const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-  if (bearer === config.adminToken || queryToken === config.adminToken) {
+  if (bearer === config.adminToken) {
     next();
     return;
   }
@@ -40,6 +39,13 @@ function adminAuth(req: Request, res: Response, next: NextFunction) {
 }
 
 async function main() {
+  if (config.publicBaseUrl && !config.adminToken) {
+    throw new Error("ADMIN_TOKEN is required when PUBLIC_BASE_URL is set.");
+  }
+  if (config.publicBaseUrl && !(process.env.MCP_AUTH_PASSWORD ?? "").trim()) {
+    throw new Error("MCP_AUTH_PASSWORD is required when PUBLIC_BASE_URL is set.");
+  }
+
   await storage.init();
 
   const app = express();
@@ -104,7 +110,7 @@ async function main() {
 
   // --- standalone admin page ---
   const here = path.dirname(fileURLToPath(import.meta.url));
-  app.get(["/admin", "/admin/"], adminAuth, async (_req, res) => {
+  app.get(["/admin", "/admin/"], async (_req, res) => {
     // dist/server.js sits next to dist/admin/admin.html; in dev it's src/admin/admin.html.
     for (const candidate of [path.join(here, "admin/admin.html"), path.join(here, "../src/admin/admin.html")]) {
       try {
