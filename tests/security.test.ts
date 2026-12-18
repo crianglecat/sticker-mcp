@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { once } from "node:events";
+import test from "node:test";
+import express from "express";
+import { isPublicAddress } from "../src/mcp.js";
+
+test("public address policy rejects private and special-use destinations", () => {
+  for (const address of [
+    "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.0.1",
+    "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+    "192.0.2.1", "198.51.100.1", "203.0.113.1", "::", "::1",
+    "fc00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::a00:1",
+    "2002:7f00:1::1", "2001:db8::1", "ff00::1"
+  ]) {
+    assert.equal(isPublicAddress(address), false, address);
+  }
+  for (const address of ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"]) {
+    assert.equal(isPublicAddress(address), true, address);
+  }
+});
+
+test("OAuth enforces redirect binding and PKCE and never redirects with a password", async () => {
+  process.env.MCP_AUTH_PASSWORD = "test-only-password";
+  const { setupOAuth } = await import("../src/oauth.js");
+  const app = express();
+  app.set("trust proxy", false);
+  const auth = setupOAuth(app, "https://sticker.example.com", "test");
+  app.get("/protected", auth, (_req, res) => res.sendStatus(204));
+  const server = app.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const origin = "http://127.0.0.1:" + addr.port;
+    const redirectUri = "https://example.com/callback";
+    const registration = await fetch(origin + "/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [redirectUri] })
+    });
+    assert.equal(registration.status, 201);
+    const { client_id } = await registration.json() as { client_id: string };
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+    const form = {
+      client_id,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "<script>test</script>"
+    };
+    const post = (path: string, data: Record<string, string>) => fetch(origin + path, {
+      method: "POST",
+      redirect: "manual",
+      body: new URLSearchParams(data)
+    });
+    const page = await fetch(origin + "/oauth/authorize?" + new URLSearchParams(form));
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.ok(html.includes("&lt;script&gt;"));
+    assert.ok(!html.includes("<script>test</script>"));
+
+    const invalid = await post("/oauth/authorize", { ...form, redirect_uri: "https://example.org/wrong", password: "test-only-password" });
+    assert.equal(invalid.status, 400);
+    const denied = await post("/oauth/authorize", { ...form, password: "mistyped-secret" });
+    assert.equal(denied.status, 302);
+    assert.ok(!denied.headers.get("location")?.includes("mistyped-secret"));
+    const approved = await post("/oauth/authorize", { ...form, password: "test-only-password" });
+    assert.equal(approved.status, 302);
+    const location = approved.headers.get("location");
+    assert.ok(location);
+    const code = new URL(location).searchParams.get("code");
+    assert.ok(code);
+    const exchange = { grant_type: "authorization_code", client_id, redirect_uri: redirectUri, code };
+    assert.equal((await post("/oauth/token", { ...exchange, code_verifier: "x".repeat(43) })).status, 400);
+    const accepted = await post("/oauth/token", { ...exchange, code_verifier: verifier });
+    assert.equal(accepted.status, 200);
+    const { access_token } = await accepted.json() as { access_token: string };
+    assert.equal((await fetch(origin + "/protected", { headers: { Authorization: "Bearer " + access_token } })).status, 204);
+    assert.equal((await post("/oauth/token", { ...exchange, code_verifier: verifier })).status, 400);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
