@@ -19,3 +19,4 @@ jobs:
       - run: npx --no-install tsx --test tests/security.test.ts
       - run: npm run build
       - run: docker build -t sticker-mcp:ci .
+      - run: npm audit --omit=dev
