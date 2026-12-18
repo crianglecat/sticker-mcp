@@ -85,3 +85,5 @@ test("OAuth enforces redirect binding and PKCE and never redirects with a passwo
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }
 });
+
+// These tests run locally in CI without external services or real credentials.
