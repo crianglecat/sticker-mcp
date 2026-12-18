@@ -167,7 +167,7 @@ function isPublicIpv6(value: string): boolean {
   return true;
 }
 
-function isPublicAddress(address: string): boolean {
+export function isPublicAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 4) return isPublicIpv4(address);
   if (family === 6) return isPublicIpv6(address);
