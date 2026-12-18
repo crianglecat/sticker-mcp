@@ -11,6 +11,7 @@ RUN npm run build
 RUN npm prune --omit=dev --include=optional
 
 FROM node:22-alpine AS runtime
+RUN apk add --no-cache su-exec
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -19,6 +20,6 @@ COPY --from=build /app/package*.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 RUN mkdir -p /app/data/images && chown -R node:node /app
-USER node
+USER root
 EXPOSE 3000
-CMD ["node", "dist/server.js"]
+CMD ["sh", "-c", "mkdir -p /app/data/images && chown node:node /app/data /app/data/images && exec su-exec node node dist/server.js"]
