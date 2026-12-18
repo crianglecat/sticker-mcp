@@ -49,7 +49,8 @@ async function main() {
   await storage.init();
 
   const app = express();
-  app.set("trust proxy", true);
+  // Do not trust arbitrary forwarded IP headers. Behind a proxy, clients may share a limit.
+  app.set("trust proxy", false);
   app.use(
     cors({
       origin(origin, callback) {
@@ -84,7 +85,7 @@ async function main() {
         imageUrl: config.publicBaseUrl ? `${config.publicBaseUrl}${imageUrl}` : imageUrl
       });
     } catch (e) {
-      console.warn(`[sticker_upload] failed token=${token}: ${e instanceof Error ? e.message : String(e)}`);
+      console.warn(`[sticker_upload] failed: ${e instanceof Error ? e.message : String(e)}`);
       res.status(400).json({ error: e instanceof Error ? e.message : "upload failed" });
     }
   });
