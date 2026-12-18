@@ -38,7 +38,7 @@ test("OAuth enforces redirect binding and PKCE and never redirects with a passwo
     const addr = server.address();
     assert.ok(addr && typeof addr !== "string");
     const origin = "http://127.0.0.1:" + addr.port;
-    const redirectUri = "https://example.com/callback";
+    const redirectUri = "https://example.com/callback?fixed=1&source=test";
     const registration = await fetch(origin + "/oauth/register", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -54,7 +54,7 @@ test("OAuth enforces redirect binding and PKCE and never redirects with a passwo
       response_type: "code",
       code_challenge: challenge,
       code_challenge_method: "S256",
-      state: "<script>test</script>"
+      state: "<script>test</script>& +%\"'中文"
     };
     const post = (path: string, data: Record<string, string>) => fetch(origin + path, {
       method: "POST",
@@ -63,6 +63,8 @@ test("OAuth enforces redirect binding and PKCE and never redirects with a passwo
     });
     const page = await fetch(origin + "/oauth/authorize?" + new URLSearchParams(form));
     assert.equal(page.status, 200);
+    assert.equal(page.headers.get("content-security-policy"),
+      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
     const html = await page.text();
     assert.ok(html.includes("&lt;script&gt;"));
     assert.ok(!html.includes("<script>test</script>"));
@@ -73,10 +75,28 @@ test("OAuth enforces redirect binding and PKCE and never redirects with a passwo
     assert.equal(denied.status, 302);
     assert.ok(!denied.headers.get("location")?.includes("mistyped-secret"));
     const approved = await post("/oauth/authorize", { ...form, password: "test-only-password" });
-    assert.equal(approved.status, 302);
-    const location = approved.headers.get("location");
-    assert.ok(location);
-    const code = new URL(location).searchParams.get("code");
+    assert.equal(approved.status, 200);
+    assert.equal(approved.headers.get("location"), null);
+    assert.match(approved.headers.get("content-type") ?? "", /^text\/html/);
+    assert.equal(approved.headers.get("cache-control"), "no-store");
+    assert.equal(approved.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(approved.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(approved.headers.get("content-security-policy"),
+      "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+    const completion = await approved.text();
+    assert.ok(!/<(?:script|form|iframe|img)\b/i.test(completion));
+    assert.ok(!completion.includes("test-only-password") && !completion.includes(challenge));
+    const refresh = /<meta http-equiv="refresh" content="0; url=([^"]+)">/.exec(completion)?.[1];
+    const link = /<a href="([^"]+)" rel="noreferrer">/.exec(completion)?.[1];
+    assert.ok(link && link === refresh);
+    assert.ok(link.includes("&amp;") && !/&(?!amp;)/.test(link));
+    const target = new URL(link.replaceAll("&amp;", "&"));
+    assert.ok(target.origin + target.pathname === "https://example.com/callback");
+    assert.equal(target.searchParams.get("state"), form.state);
+    assert.equal(target.searchParams.get("fixed"), "1");
+    assert.equal(target.searchParams.get("source"), "test");
+    assert.deepEqual([...target.searchParams.keys()], ["fixed", "source", "code", "state"]);
+    const code = target.searchParams.get("code");
     assert.ok(code);
     const exchange = { grant_type: "authorization_code", client_id, redirect_uri: redirectUri, code };
     assert.equal((await post("/oauth/token", { ...exchange, code_verifier: "x".repeat(43) })).status, 400);

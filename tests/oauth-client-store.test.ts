@@ -69,8 +69,12 @@ async function authorize(url: string, client_id: string) {
   const res = await fetch(url + "/oauth/authorize", {
     method: "POST", redirect: "manual", body: new URLSearchParams({ ...form, password })
   });
-  assert.equal(res.status, 302);
-  const code = new URL(res.headers.get("location")!).searchParams.get("code");
+  assert.equal(res.status, 200);
+  const link = /<a href="([^"]+)"/.exec(await res.text())?.[1];
+  assert.ok(link);
+  const target = new URL(link.replaceAll("&amp;", "&"));
+  assert.ok(!target.searchParams.has("state"));
+  const code = target.searchParams.get("code");
   assert.ok(code);
   return { code, client_id, redirect_uri, code_verifier, grant_type: "authorization_code" };
 }
