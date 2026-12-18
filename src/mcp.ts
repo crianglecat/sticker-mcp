@@ -160,19 +160,10 @@ function isPublicIpv6(value: string): boolean {
   const parts = expandIpv6(value);
   if (!parts) return false;
   const [first = 0, second = 0] = parts;
-  if (parts.every((part) => part === 0)) return false;
-  if (parts.slice(0, 7).every((part) => part === 0) && parts[7] === 1) return false;
-  if ((first & 0xfe00) === 0xfc00) return false;
-  if ((first & 0xffc0) === 0xfe80) return false;
-  if ((first & 0xff00) === 0xff00) return false;
-  if (first === 0x2001 && (second === 0x0db8 || second === 0x0002)) return false;
-
-  const ipv4Mapped = parts.slice(0, 5).every((part) => part === 0) && parts[5] === 0xffff;
-  if (ipv4Mapped) {
-    const high = parts[6] ?? 0;
-    const low = parts[7] ?? 0;
-    return isPublicIpv4(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
-  }
+  // Permit only global unicast; reject mapped, translation, and special-use ranges.
+  if ((first & 0xe000) !== 0x2000) return false;
+  if (first === 0x2001 && (second < 0x0200 || second === 0x0db8)) return false;
+  if (first === 0x2002 || (first === 0x3fff && second < 0x1000)) return false;
   return true;
 }
 
@@ -220,8 +211,12 @@ async function requestPublicUrl(url: URL): Promise<DownloadResult> {
     const request = transport.request(
       {
         protocol: url.protocol,
-        hostname: url.hostname,
+        hostname: url.hostname.replace(/^\[|\]$/g, ""),
         port: url.port || undefined,
+        family: resolved.family,
+        autoSelectFamily: false,
+        agent: false,
+        signal: AbortSignal.timeout(20_000),
         path: `${url.pathname}${url.search}`,
         method: "GET",
         headers: {
@@ -229,18 +224,18 @@ async function requestPublicUrl(url: URL): Promise<DownloadResult> {
           "User-Agent": "sticker-mcp/1.1"
         },
         lookup: pinnedLookup,
-        servername: url.protocol === "https:" ? url.hostname : undefined
+        servername: url.protocol === "https:" && !isIP(url.hostname.replace(/^\[|\]$/g, "")) ? url.hostname : undefined
       },
       (response) => {
         const status = response.statusCode ?? 0;
         const location = response.headers.location;
         if (status >= 300 && status < 400 && location) {
-          response.resume();
+          response.destroy();
           resolve({ status, location, contentType: "", buffer: Buffer.alloc(0) });
           return;
         }
         if (status < 200 || status >= 300) {
-          response.resume();
+          response.destroy();
           reject(new Error(`Download failed: HTTP ${status}`));
           return;
         }
@@ -532,7 +527,7 @@ export function createStickerServer(
     async ({ name, emotions }) => {
       const slot = createStickerUploadSlot(name, emotions);
       const url = uploadUrl(config, slot.token);
-      console.log(`[create_sticker_upload] token=${slot.token} name="${slot.name}" tags=${JSON.stringify(slot.emotions)}`);
+      console.log(`[create_sticker_upload] name="${slot.name}" tags=${JSON.stringify(slot.emotions)}`);
       return {
         content: [
           {
