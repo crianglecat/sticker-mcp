@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,7 +93,7 @@ async function main() {
 
   app.use(express.json({ limit: "12mb" }));
 
-  const bearerAuth = setupOAuth(app, config.publicBaseUrl, "sticker-mcp");
+  const { bearerAuth, close } = await setupOAuth(app, config.publicBaseUrl, "sticker-mcp", config.dataDir);
 
   // --- sticker images (referenced by widget structuredContent.imageUrl) ---
   app.get("/images/:filename", async (req, res) => {
@@ -223,6 +224,38 @@ async function main() {
   });
   httpServer.keepAliveTimeout = 70_000;
   httpServer.headersTimeout = 75_000;
+
+  let deadline: NodeJS.Timeout | undefined;
+  // Connections busy at close() can become idle later with keep-alive enabled.
+  httpServer.prependListener("request", (_req, res) => {
+    res.once("finish", () => {
+      if (deadline) httpServer.closeIdleConnections();
+    });
+  });
+
+  function shutdown() {
+    if (deadline) return;
+    deadline = setTimeout(() => {
+      console.error("Shutdown timed out after 15 seconds");
+      process.exit(1);
+    }, 15_000);
+    httpServer.close();
+    console.log("HTTP shutdown started");
+  }
+
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  try {
+    // Only this path releases OAuth, after active HTTP connections have drained.
+    await once(httpServer, "close");
+    await close();
+    console.log("OAuth cleanup complete");
+  } finally {
+    process.off("SIGTERM", shutdown);
+    process.off("SIGINT", shutdown);
+    // Allow normal exit, but retain the deadline if another handle keeps Node alive.
+    deadline?.unref();
+  }
 }
 
 main().catch((error) => {
