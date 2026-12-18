@@ -214,7 +214,6 @@ async function requestPublicUrl(url: URL): Promise<DownloadResult> {
         hostname: url.hostname.replace(/^\[|\]$/g, ""),
         port: url.port || undefined,
         family: resolved.family,
-        autoSelectFamily: false,
         agent: false,
         signal: AbortSignal.timeout(20_000),
         path: `${url.pathname}${url.search}`,
