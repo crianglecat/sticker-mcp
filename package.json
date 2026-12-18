@@ -39,7 +39,7 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "cors": "^2.8.5",
     "express": "^5.1.0",
-    "sharp": "^0.34.5",
+    "sharp": "^0.35.6",
     "zod": "^4.4.3"
   },
   "devDependencies": {
@@ -53,9 +53,5 @@
   },
   "engines": {
     "node": ">=20"
-  },
-  "optionalDependencies": {
-    "@img/sharp-libvips-linuxmusl-x64": "^1.2.4",
-    "@img/sharp-linuxmusl-x64": "^0.34.5"
   }
 }
