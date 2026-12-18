@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import crypto from "node:crypto";
 import { once } from "node:events";
 import test from "node:test";
@@ -20,12 +23,14 @@ test("public address policy rejects private and special-use destinations", () =>
   }
 });
 
-test("OAuth enforces redirect binding and PKCE and never redirects with a password", async () => {
+test("OAuth enforces redirect binding and PKCE and never redirects with a password", async (t) => {
   process.env.MCP_AUTH_PASSWORD = "test-only-password";
   const { setupOAuth } = await import("../src/oauth.js");
   const app = express();
   app.set("trust proxy", false);
-  const auth = setupOAuth(app, "https://sticker.example.com", "test");
+  const dir = await mkdtemp(join(tmpdir(), "oauth-security-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { bearerAuth: auth, close } = await setupOAuth(app, "https://sticker.example.com", "test", dir);
   app.get("/protected", auth, (_req, res) => res.sendStatus(204));
   const server = app.listen(0, "127.0.0.1");
   try {
@@ -81,6 +86,7 @@ test("OAuth enforces redirect binding and PKCE and never redirects with a passwo
     assert.equal((await fetch(origin + "/protected", { headers: { Authorization: "Bearer " + access_token } })).status, 204);
     assert.equal((await post("/oauth/token", { ...exchange, code_verifier: verifier })).status, 400);
   } finally {
+    await close();
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }

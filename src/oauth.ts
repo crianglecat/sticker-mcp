@@ -3,6 +3,7 @@
  *
  * If MCP_AUTH_PASSWORD is not set, protected routes remain unauthenticated.
  */
+import { CLIENT_TTL_MS, OAuthClientStore, validRedirectUri } from "./oauth-client-store.js";
 import crypto from "node:crypto";
 import express from "express";
 import type { Request, Response, NextFunction, Express } from "express";
@@ -11,8 +12,6 @@ const PASSWORD = process.env.MCP_AUTH_PASSWORD ?? "";
 const ENABLED = PASSWORD.length > 0;
 const ACCESS_TOKEN_TTL_SECONDS = 24 * 60 * 60;
 const CODE_TTL_MS = 5 * 60 * 1000;
-const CLIENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_CLIENTS = 1000;
 const MAX_FAILURES = 5;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const BLOCK_MS = 15 * 60 * 1000;
@@ -24,13 +23,6 @@ interface AuthorizationCode {
   codeChallenge: string;
 }
 
-interface RegisteredClient {
-  redirectUris: string[];
-  clientName?: string;
-  issuedAt: number;
-  expiresAt: number;
-}
-
 interface LoginAttempts {
   failures: number;
   resetAt: number;
@@ -38,7 +30,6 @@ interface LoginAttempts {
 }
 
 const codes = new Map<string, AuthorizationCode>();
-const clients = new Map<string, RegisteredClient>();
 const loginAttempts = new Map<string, LoginAttempts>();
 
 function randomHex(bytes = 16) {
@@ -98,18 +89,6 @@ function verifyAccessToken(token: string) {
   }
 }
 
-function validRedirectUri(value: string): boolean {
-  if (value.length === 0 || value.length > 2048) return false;
-  try {
-    const url = new URL(value);
-    if (url.username || url.password || url.hash) return false;
-    if (url.protocol === "https:") return true;
-    return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1");
-  } catch {
-    return false;
-  }
-}
-
 function loginKey(req: Request): string {
   return req.ip || req.socket.remoteAddress || "unknown";
 }
@@ -136,34 +115,53 @@ function verifyPkce(verifier: string, challenge: string): boolean {
   return safeSecretEqual(actual, challenge);
 }
 
-function registeredAuthorization(
-  clientId: string,
-  redirectUri: string
-): RegisteredClient | null {
-  const client = clients.get(clientId);
-  if (!client || client.expiresAt <= Date.now() || !client.redirectUris.includes(redirectUri)) return null;
-  return client;
-}
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [code, value] of codes) if (value.expires <= now) codes.delete(code);
-  for (const [clientId, client] of clients) if (client.expiresAt <= now) clients.delete(clientId);
-  for (const [key, attempts] of loginAttempts) {
-    if (attempts.resetAt <= now && attempts.blockedUntil <= now) loginAttempts.delete(key);
-  }
-}, 60_000).unref();
+// Express retains the installed routes after close. Reuse requires a fresh app.
+const initialized = new WeakSet<Express>();
 
 const urlencodedParser = express.urlencoded({ extended: false, limit: "32kb" });
 
-export function setupOAuth(app: Express, baseUrl: string | null, serviceName: string) {
+export async function setupOAuth(app: Express, baseUrl: string | null, serviceName: string, dataDir: string) {
   if (!ENABLED) {
-    return (_req: Request, _res: Response, next: NextFunction) => next();
+    return { bearerAuth: (_req: Request, _res: Response, next: NextFunction) => next(), close: async () => {} };
   }
   if (!baseUrl) {
     throw new Error("PUBLIC_BASE_URL is required when MCP_AUTH_PASSWORD is set.");
   }
 
+  if (initialized.has(app)) throw new Error("OAuth already initialized for this app");
+  initialized.add(app);
+  const clients = await OAuthClientStore.open(dataDir).catch(error => {
+    initialized.delete(app);
+    throw error;
+  });
+  try {
+    const bearerAuth = installRoutes(app, baseUrl, serviceName, clients);
+    const timer = setInterval(() => {
+      const now = Date.now();
+      for (const [code, value] of codes) if (value.expires <= now) codes.delete(code);
+      for (const [key, attempts] of loginAttempts) {
+        if (attempts.resetAt <= now && attempts.blockedUntil <= now) loginAttempts.delete(key);
+      }
+      void clients.prune().catch(() => console.error("OAuth client cleanup failed"));
+    }, 60_000).unref();
+    let closing: Promise<void> | undefined;
+    return {
+      bearerAuth,
+      close() {
+        if (!closing) {
+          clearInterval(timer);
+          closing = clients.close();
+        }
+        return closing;
+      }
+    };
+  } catch (error) {
+    await clients.close();
+    throw error;
+  }
+}
+
+function installRoutes(app: Express, baseUrl: string, serviceName: string, clients: OAuthClientStore) {
   app.get("/.well-known/oauth-authorization-server", (_req, res) => {
     res.json({
       issuer: baseUrl,
@@ -186,7 +184,7 @@ export function setupOAuth(app: Express, baseUrl: string | null, serviceName: st
     });
   });
 
-  app.post("/oauth/register", express.json({ limit: "64kb" }), (req, res) => {
+  app.post("/oauth/register", express.json({ limit: "64kb" }), async (req, res) => {
     const body = (req.body ?? {}) as { redirect_uris?: unknown; client_name?: unknown };
     const redirectUris = Array.isArray(body.redirect_uris)
       ? Array.from(new Set(body.redirect_uris.filter((uri): uri is string => typeof uri === "string")))
@@ -198,23 +196,30 @@ export function setupOAuth(app: Express, baseUrl: string | null, serviceName: st
       });
       return;
     }
-    if (clients.size >= MAX_CLIENTS) {
-      res.status(429).json({ error: "temporarily_unavailable" });
-      return;
-    }
-
     const clientName =
       typeof body.client_name === "string" && body.client_name.length <= 100
         ? body.client_name
         : undefined;
     const clientId = `${serviceSlug(serviceName)}-${randomHex(16)}`;
-    const issuedAt = Math.floor(Date.now() / 1000);
-    clients.set(clientId, {
-      redirectUris,
-      clientName,
-      issuedAt,
-      expiresAt: Date.now() + CLIENT_TTL_MS
-    });
+    const now = Date.now();
+    const issuedAt = Math.floor(now / 1000);
+    try {
+      const saved = await clients.register({
+        client_id: clientId,
+        redirect_uris: redirectUris,
+        client_name: clientName,
+        issued_at: issuedAt,
+        expires_at: now + CLIENT_TTL_MS
+      });
+      if (!saved) {
+        res.status(429).json({ error: "temporarily_unavailable" });
+        return;
+      }
+    } catch {
+      console.error("OAuth client registration could not be persisted");
+      res.status(503).json({ error: "temporarily_unavailable" });
+      return;
+    }
 
     res.status(201).json({
       client_id: clientId,
@@ -239,7 +244,7 @@ export function setupOAuth(app: Express, baseUrl: string | null, serviceName: st
       responseType !== "code" ||
       codeChallengeMethod !== "S256" ||
       !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) ||
-      !registeredAuthorization(clientId, redirectUri)
+      !clients.accepts(clientId, redirectUri)
     ) {
       res.status(400).json({ error: "invalid_request", error_description: "Invalid OAuth client, redirect URI, or PKCE parameters." });
       return;
@@ -307,7 +312,7 @@ button:hover{filter:brightness(1.07)}
       responseType !== "code" ||
       codeChallengeMethod !== "S256" ||
       !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) ||
-      !registeredAuthorization(clientId, redirectUri)
+      !clients.accepts(clientId, redirectUri)
     ) {
       res.status(400).json({ error: "invalid_request", error_description: "Invalid OAuth client, redirect URI, or PKCE parameters." });
       return;
