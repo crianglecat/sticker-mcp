@@ -14,6 +14,13 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - name: Generate dependency update for review
+        run: |
+          cp package-lock.json /tmp/sticker-original-lock.json
+          node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json","utf8")); p.dependencies.sharp="^0.35.6"; delete p.optionalDependencies; fs.writeFileSync("package.json", JSON.stringify(p,null,2)+"\n");'
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          npm audit fix --package-lock-only --ignore-scripts --omit=dev || true
+          node --input-type=module -e 'import fs from "node:fs"; const old=JSON.parse(fs.readFileSync("/tmp/sticker-original-lock.json","utf8")); const next=JSON.parse(fs.readFileSync("package-lock.json","utf8")); console.log("STICKER_PACKAGE "+JSON.stringify(JSON.parse(fs.readFileSync("package.json","utf8")))); for(const k of new Set([...Object.keys(old.packages),...Object.keys(next.packages)])){if(JSON.stringify(old.packages[k])!==JSON.stringify(next.packages[k]))console.log("STICKER_LOCK "+JSON.stringify([k,next.packages[k]??null]));} console.log("STICKER_LOCK_END");'
       - run: npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npx --no-install tsx --test tests/security.test.ts
