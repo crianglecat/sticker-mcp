@@ -349,7 +349,30 @@ button:hover{filter:brightness(1.07)}
     const redirect = new URL(redirectUri);
     redirect.searchParams.set("code", code);
     if (state) redirect.searchParams.set("state", state);
-    res.redirect(redirect.toString());
+    // End the same-origin form submission before navigating to the registered client.
+    // A cross-origin 302 here can be blocked by the password page's form-action.
+    const callback = htmlEscape(redirect.href);
+    res.set({
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy":
+        "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+    });
+    res.status(200).type("html").send(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="0; url=${callback}">
+  <title>授权成功</title>
+</head>
+<body>
+  <h1>授权成功</h1>
+  <p>正在返回客户端。如果没有自动跳转，请点击下方链接。</p>
+  <a href="${callback}" rel="noreferrer">继续返回客户端</a>
+</body>
+</html>`);
   });
 
   app.post("/oauth/token", urlencodedParser, express.json({ limit: "32kb" }), (req, res) => {
