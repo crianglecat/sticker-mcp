@@ -2,6 +2,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import path from "node:path";
 import fs from "node:fs/promises";
+import * as http from "node:http";
+import * as https from "node:https";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import sharp from "sharp";
 import type { AppConfig } from "./config.js";
 import { imageOrigins } from "./config.js";
@@ -11,7 +15,6 @@ import { STICKER_VIEW_MIME, STICKER_VIEW_URI, stickerViewHtml } from "./widget/s
 
 const MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
 const ALLOWED_MIME = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
-const WIDGET_DOMAIN = "https://sticker-mcp.asashiki.com";
 const stickerPayloadSchema = {
   id: z.string(),
   name: z.string(),
@@ -31,11 +34,14 @@ const stickerUploadSchema = {
 
 function cspMeta(config: AppConfig) {
   const origins = imageOrigins(config);
-  return {
+  const meta: Record<string, unknown> = {
     ui: { csp: { resourceDomains: origins, connectDomains: origins } },
-    "openai/widgetDomain": WIDGET_DOMAIN,
     "openai/widgetCSP": { resource_domains: origins, connect_domains: origins }
   };
+  if (config.publicBaseUrl) {
+    meta["openai/widgetDomain"] = new URL(config.publicBaseUrl).origin;
+  }
+  return meta;
 }
 
 export interface StickerPayload {
@@ -94,32 +100,209 @@ async function detectMime(buffer: Buffer, fallback: string): Promise<string> {
   return fallback;
 }
 
-async function readImageUrl(imageUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
-  let buffer: Buffer;
-  let mimeType: string;
+interface ResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
 
+interface DownloadResult {
+  status: number;
+  location?: string;
+  contentType: string;
+  buffer: Buffer;
+}
+
+function parseIpv4(value: string): number[] | null {
+  const parts = value.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map((part) => Number(part));
+  return octets.every((part) => Number.isInteger(part) && part >= 0 && part <= 255) ? octets : null;
+}
+
+function expandIpv6(value: string): number[] | null {
+  let input = value.toLowerCase().split("%")[0] ?? "";
+  if (input.includes(".")) {
+    const lastColon = input.lastIndexOf(":");
+    const ipv4 = parseIpv4(input.slice(lastColon + 1));
+    if (!ipv4) return null;
+    const high = ((ipv4[0] ?? 0) << 8) | (ipv4[1] ?? 0);
+    const low = ((ipv4[2] ?? 0) << 8) | (ipv4[3] ?? 0);
+    input = `${input.slice(0, lastColon)}:${high.toString(16)}:${low.toString(16)}`;
+  }
+
+  const halves = input.split("::");
+  if (halves.length > 2) return null;
+  const left = (halves[0] ?? "").split(":").filter(Boolean);
+  const right = (halves[1] ?? "").split(":").filter(Boolean);
+  const zeroCount = halves.length === 2 ? 8 - left.length - right.length : 0;
+  if (zeroCount < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const parts = [...left, ...Array(zeroCount).fill("0"), ...right];
+  if (parts.length !== 8) return null;
+  const numbers = parts.map((part) => Number.parseInt(part, 16));
+  return numbers.every((part) => Number.isInteger(part) && part >= 0 && part <= 0xffff) ? numbers : null;
+}
+
+function isPublicIpv4(value: string): boolean {
+  const parts = parseIpv4(value);
+  if (!parts) return false;
+  const [a = 0, b = 0, c = 0] = parts;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && (b === 0 || b === 168 || (b === 88 && c === 99))) return false;
+  if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  return true;
+}
+
+function isPublicIpv6(value: string): boolean {
+  const parts = expandIpv6(value);
+  if (!parts) return false;
+  const [first = 0, second = 0] = parts;
+  // Permit only global unicast; reject mapped, translation, and special-use ranges.
+  if ((first & 0xe000) !== 0x2000) return false;
+  if (first === 0x2001 && (second < 0x0200 || second === 0x0db8)) return false;
+  if (first === 0x2002 || (first === 0x3fff && second < 0x1000)) return false;
+  return true;
+}
+
+export function isPublicAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return isPublicIpv4(address);
+  if (family === 6) return isPublicIpv6(address);
+  return false;
+}
+
+async function resolvePublicAddress(hostname: string): Promise<ResolvedAddress> {
+  const host = hostname.replace(/^\[|\]$/g, "");
+  const literalFamily = isIP(host);
+  const addresses = literalFamily
+    ? [{ address: host, family: literalFamily }]
+    : await dnsLookup(host, { all: true, verbatim: true });
+
+  if (addresses.length === 0 || addresses.some((entry) => !isPublicAddress(entry.address))) {
+    throw new Error("Image URL must resolve only to public internet addresses.");
+  }
+  const selected = addresses[0];
+  if (!selected || (selected.family !== 4 && selected.family !== 6)) {
+    throw new Error("Could not resolve a public image host.");
+  }
+  return { address: selected.address, family: selected.family };
+}
+
+async function requestPublicUrl(url: URL): Promise<DownloadResult> {
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("Only public http(s) image URLs are supported.");
+  }
+  if (url.username || url.password) {
+    throw new Error("Image URLs containing credentials are not supported.");
+  }
+
+  const resolved = await resolvePublicAddress(url.hostname);
+  const transport = url.protocol === "https:" ? https : http;
+  const pinnedLookup = ((
+    _hostname: string,
+    _options: unknown,
+    callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void
+  ) => callback(null, resolved.address, resolved.family)) as NonNullable<http.RequestOptions["lookup"]>;
+
+  return new Promise<DownloadResult>((resolve, reject) => {
+    const request = transport.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname.replace(/^\[|\]$/g, ""),
+        port: url.port || undefined,
+        family: resolved.family,
+        agent: false,
+        signal: AbortSignal.timeout(20_000),
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers: {
+          Accept: ALLOWED_MIME.join(", "),
+          "User-Agent": "sticker-mcp/1.1"
+        },
+        lookup: pinnedLookup,
+        servername: url.protocol === "https:" && !isIP(url.hostname.replace(/^\[|\]$/g, "")) ? url.hostname : undefined
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        const location = response.headers.location;
+        if (status >= 300 && status < 400 && location) {
+          response.destroy();
+          resolve({ status, location, contentType: "", buffer: Buffer.alloc(0) });
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          response.destroy();
+          reject(new Error(`Download failed: HTTP ${status}`));
+          return;
+        }
+
+        const declaredLength = Number(response.headers["content-length"] ?? 0);
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_DOWNLOAD_BYTES) {
+          response.destroy();
+          reject(new Error("Image exceeds the 8MB limit."));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        response.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_DOWNLOAD_BYTES) {
+            response.destroy(new Error("Image exceeds the 8MB limit."));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on("end", () => {
+          resolve({
+            status,
+            contentType: String(response.headers["content-type"] ?? "image/png").split(";")[0]?.trim() || "image/png",
+            buffer: Buffer.concat(chunks, total)
+          });
+        });
+        response.on("error", reject);
+      }
+    );
+
+    request.setTimeout(20_000, () => request.destroy(new Error("Image download timed out.")));
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+async function downloadPublicImage(imageUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  let current = new URL(imageUrl);
+  const visited = new Set<string>();
+
+  for (let redirects = 0; redirects <= 5; redirects += 1) {
+    if (visited.has(current.href)) throw new Error("Image URL redirect loop detected.");
+    visited.add(current.href);
+
+    const result = await requestPublicUrl(current);
+    if (result.location) {
+      if (redirects === 5) throw new Error("Image URL has too many redirects.");
+      current = new URL(result.location, current);
+      continue;
+    }
+    return { buffer: result.buffer, mimeType: result.contentType };
+  }
+  throw new Error("Image download failed.");
+}
+
+async function readImageUrl(imageUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
   if (imageUrl.startsWith("data:image/")) {
     throw new Error("add_sticker does not accept data URI or base64 image data. Use create_sticker_upload and upload the original image bytes to the returned uploadUrl.");
   }
 
-  const parsed = new URL(imageUrl);
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("Only public http(s) image URLs are supported. For attached image files, use create_sticker_upload.");
-  }
-  const res = await fetch(parsed, { redirect: "follow", signal: AbortSignal.timeout(20_000) });
-  if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
-  const declared = res.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length > MAX_DOWNLOAD_BYTES) throw new Error("Image exceeds the 8MB limit.");
-  buffer = bytes;
-  mimeType = declared;
-
-  mimeType = await detectMime(buffer, mimeType);
+  const downloaded = await downloadPublicImage(imageUrl);
+  const mimeType = await detectMime(downloaded.buffer, downloaded.mimeType);
   if (!ALLOWED_MIME.includes(mimeType)) {
     throw new Error(`Unsupported image type '${mimeType}'. Allowed: ${ALLOWED_MIME.join(", ")}`);
   }
-  if (buffer.length > MAX_DOWNLOAD_BYTES) throw new Error("Image exceeds the 8MB limit.");
-  return { buffer, mimeType };
+  return { buffer: downloaded.buffer, mimeType };
 }
 
 function describeImageUrl(imageUrl: string): string {
@@ -343,7 +526,7 @@ export function createStickerServer(
     async ({ name, emotions }) => {
       const slot = createStickerUploadSlot(name, emotions);
       const url = uploadUrl(config, slot.token);
-      console.log(`[create_sticker_upload] token=${slot.token} name="${slot.name}" tags=${JSON.stringify(slot.emotions)}`);
+      console.log(`[create_sticker_upload] name="${slot.name}" tags=${JSON.stringify(slot.emotions)}`);
       return {
         content: [
           {

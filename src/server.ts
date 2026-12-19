@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,8 +32,7 @@ function adminAuth(req: Request, res: Response, next: NextFunction) {
   }
   const header = req.headers.authorization ?? "";
   const bearer = header.startsWith("Bearer ") ? header.slice(7) : null;
-  const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-  if (bearer === config.adminToken || queryToken === config.adminToken) {
+  if (bearer === config.adminToken) {
     next();
     return;
   }
@@ -40,10 +40,18 @@ function adminAuth(req: Request, res: Response, next: NextFunction) {
 }
 
 async function main() {
+  if (config.publicBaseUrl && !config.adminToken) {
+    throw new Error("ADMIN_TOKEN is required when PUBLIC_BASE_URL is set.");
+  }
+  if (config.publicBaseUrl && !(process.env.MCP_AUTH_PASSWORD ?? "").trim()) {
+    throw new Error("MCP_AUTH_PASSWORD is required when PUBLIC_BASE_URL is set.");
+  }
+
   await storage.init();
 
   const app = express();
-  app.set("trust proxy", true);
+  // Do not trust arbitrary forwarded IP headers. Behind a proxy, clients may share a limit.
+  app.set("trust proxy", false);
   app.use(
     cors({
       origin(origin, callback) {
@@ -78,14 +86,14 @@ async function main() {
         imageUrl: config.publicBaseUrl ? `${config.publicBaseUrl}${imageUrl}` : imageUrl
       });
     } catch (e) {
-      console.warn(`[sticker_upload] failed token=${token}: ${e instanceof Error ? e.message : String(e)}`);
+      console.warn(`[sticker_upload] failed: ${e instanceof Error ? e.message : String(e)}`);
       res.status(400).json({ error: e instanceof Error ? e.message : "upload failed" });
     }
   });
 
   app.use(express.json({ limit: "12mb" }));
 
-  const bearerAuth = setupOAuth(app, config.publicBaseUrl, "sticker-mcp");
+  const { bearerAuth, close } = await setupOAuth(app, config.publicBaseUrl, "sticker-mcp", config.dataDir);
 
   // --- sticker images (referenced by widget structuredContent.imageUrl) ---
   app.get("/images/:filename", async (req, res) => {
@@ -104,7 +112,7 @@ async function main() {
 
   // --- standalone admin page ---
   const here = path.dirname(fileURLToPath(import.meta.url));
-  app.get(["/admin", "/admin/"], adminAuth, async (_req, res) => {
+  app.get(["/admin", "/admin/"], async (_req, res) => {
     // dist/server.js sits next to dist/admin/admin.html; in dev it's src/admin/admin.html.
     for (const candidate of [path.join(here, "admin/admin.html"), path.join(here, "../src/admin/admin.html")]) {
       try {
@@ -216,6 +224,38 @@ async function main() {
   });
   httpServer.keepAliveTimeout = 70_000;
   httpServer.headersTimeout = 75_000;
+
+  let deadline: NodeJS.Timeout | undefined;
+  // Connections busy at close() can become idle later with keep-alive enabled.
+  httpServer.prependListener("request", (_req, res) => {
+    res.once("finish", () => {
+      if (deadline) httpServer.closeIdleConnections();
+    });
+  });
+
+  function shutdown() {
+    if (deadline) return;
+    deadline = setTimeout(() => {
+      console.error("Shutdown timed out after 15 seconds");
+      process.exit(1);
+    }, 15_000);
+    httpServer.close();
+    console.log("HTTP shutdown started");
+  }
+
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  try {
+    // Only this path releases OAuth, after active HTTP connections have drained.
+    await once(httpServer, "close");
+    await close();
+    console.log("OAuth cleanup complete");
+  } finally {
+    process.off("SIGTERM", shutdown);
+    process.off("SIGINT", shutdown);
+    // Allow normal exit, but retain the deadline if another handle keeps Node alive.
+    deadline?.unref();
+  }
 }
 
 main().catch((error) => {

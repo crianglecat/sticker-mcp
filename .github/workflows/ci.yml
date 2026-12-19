@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, secure-deploy]
   pull_request:
 
 jobs:
@@ -14,7 +14,9 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
+      - run: npx --no-install tsx --test tests/*.test.ts
       - run: npm run build
       - run: docker build -t sticker-mcp:ci .
+      - run: npm audit --omit=dev
